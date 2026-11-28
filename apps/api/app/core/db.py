@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from threading import Lock
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
@@ -12,13 +13,28 @@ class Base(DeclarativeBase):
 
 _engine = None
 _SessionLocal: sessionmaker[Session] | None = None
+_engine_lock = Lock()
 
 
 def get_engine():
     global _engine, _SessionLocal
     if _engine is None:
-        _engine = create_engine(get_settings().database_url, pool_pre_ping=True, future=True)
-        _SessionLocal = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False)
+        with _engine_lock:
+            if _engine is None:
+                settings = get_settings()
+                if settings.database_profile == "managed":
+                    from .managed_db import managed_engine  # noqa: PLC0415
+
+                    engine = managed_engine(settings.database_url)
+                else:
+                    engine = create_engine(settings.database_url, pool_pre_ping=True, future=True)
+                try:
+                    sessions = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+                except BaseException:
+                    engine.dispose()
+                    raise
+                _SessionLocal = sessions
+                _engine = engine
     return _engine
 
 
