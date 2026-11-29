@@ -691,3 +691,286 @@ def test_third_party_acl_rejected_by_app_and_migration_and_rolled_back(urls):
             conn.execute(text("DROP ROLE phase2a_acl_probe"))
         app.dispose()
         admin.dispose()
+
+
+def test_managed_app_startup_pool_and_restart(urls, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+
+    from app.core import db
+    from app.core.config import get_settings
+    from app.main import create_app
+
+    monkeypatch.setenv('WARILINK_DATABASE_PROFILE', 'managed')
+    monkeypatch.setenv('WARILINK_DATABASE_URL', urls[0])
+    monkeypatch.setenv('WARILINK_ENVIRONMENT', 'test')
+    monkeypatch.setenv('WARILINK_RATE_LIMITS_ENABLED', 'true')
+    get_settings.cache_clear()
+    db.dispose_engine()
+    states = []
+
+    def checked(conn):
+        states.append((conn.execute(text('SHOW transaction_read_only')).scalar_one(),
+                       conn.execute(text('SHOW lock_timeout')).scalar_one(),
+                       conn.execute(text('SHOW statement_timeout')).scalar_one()))
+        check_app_database(conn)
+
+    monkeypatch.setattr('app.main.check_app_database', checked)
+    admin = create_engine(urls[1], poolclass=NullPool, hide_parameters=True)
+    try:
+        app = create_app()
+        with TestClient(app, headers={'X-WariLink-CSRF': '1'}) as client:
+            engine = db.get_engine()
+            assert client.get('/api/v1/health').json() == {'status': 'ok', 'environment': 'test'}
+            assert engine.pool.size() == 4 and engine.pool._max_overflow == 0
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(lambda _: client.post('/api/v1/identity/guest'), range(2)))
+            assert all(r.status_code == 201 for r in responses)
+            with engine.connect() as conn:
+                assert conn.execute(text('SHOW transaction_read_only')).scalar_one() == 'off'
+                assert conn.execute(text('SHOW lock_timeout')).scalar_one() == '0'
+                assert conn.execute(text('SHOW statement_timeout')).scalar_one() == '0'
+            assert engine.pool.checkedout() == 0
+        assert db._engine is None and db._SessionLocal is None
+        assert not app.state.database_ready
+        with admin.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM pg_stat_activity WHERE usename='warilink_app' "
+                                     "AND datname=current_database() AND pid<>pg_backend_pid()")).scalar_one() == 0
+        with TestClient(app) as client:
+            assert client.get('/api/v1/health').status_code == 200
+            assert db.get_engine() is not engine
+        assert states == [('on', '5s', '10s'), ('on', '5s', '10s')]
+        assert db._engine is None and db._SessionLocal is None
+    finally:
+        db.dispose_engine()
+        get_settings.cache_clear()
+        admin.dispose()
+
+
+def test_managed_app_rejects_schema_drift(urls, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.core import db
+    from app.core.config import get_settings
+    from app.main import create_app
+
+    admin = create_engine(urls[1], poolclass=NullPool, hide_parameters=True)
+    monkeypatch.setenv('WARILINK_DATABASE_PROFILE', 'managed')
+    monkeypatch.setenv('WARILINK_DATABASE_URL', urls[0])
+    monkeypatch.setenv('WARILINK_ENVIRONMENT', 'test')
+    get_settings.cache_clear()
+    db.dispose_engine()
+    try:
+        with admin.begin() as conn:
+            result = conn.execute(text('SELECT current_database()=:db'), {'db': os.environ['PHASE2A_TEST_DB']})
+            assert result.scalar_one()
+            conn.execute(text('ALTER TABLE public.groups ADD COLUMN phase2b_unexpected integer'))
+        app = create_app()
+        with pytest.raises(RuntimeError, match='managed database startup check failed') as error:
+            with TestClient(app):
+                pytest.fail('startup accepted schema drift')
+        assert error.value.__context__ is None and db._engine is None and not app.state.database_ready
+        assert TestClient(app).get('/api/v1/health').status_code == 503
+    finally:
+        with admin.begin() as conn:
+            conn.execute(text('ALTER TABLE public.groups DROP COLUMN IF EXISTS phase2b_unexpected'))
+        db.dispose_engine()
+        get_settings.cache_clear()
+        admin.dispose()
+
+
+@pytest.mark.parametrize('failure', ['password', 'hostname', 'unreachable'])
+def test_managed_app_rejects_connection_failures(urls, monkeypatch, failure):
+    from fastapi.testclient import TestClient
+
+    from app.core import db
+    from app.core.config import get_settings
+    from app.main import create_app
+
+    url = make_url(urls[0])
+    if failure == 'password':
+        url = url.set(password='incorrect-synthetic-password')
+    elif failure == 'hostname':
+        url = url.set(host='127.0.0.1')
+    else:
+        import socket
+
+        with socket.socket() as sock:
+            assert sock.connect_ex(('127.0.0.1', 1)) != 0
+        url = url.set(port=1)
+    monkeypatch.setenv('WARILINK_DATABASE_PROFILE', 'managed')
+    monkeypatch.setenv('WARILINK_DATABASE_URL', url.render_as_string(hide_password=False))
+    monkeypatch.setenv('WARILINK_ENVIRONMENT', 'test')
+    get_settings.cache_clear()
+    db.dispose_engine()
+    try:
+        app = create_app()
+        with pytest.raises(RuntimeError, match='managed database startup check failed') as error:
+            with TestClient(app):
+                pytest.fail('startup accepted invalid connection')
+        assert error.value.__context__ is None and db._engine is None and not app.state.database_ready
+        assert TestClient(app).get('/api/v1/health').json()['code'] == 'DATABASE_NOT_READY'
+    finally:
+        db.dispose_engine()
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize('failure', ['revision', 'third_party_acl', 'role'])
+def test_managed_app_rejects_database_drift(urls, monkeypatch, failure):
+    from fastapi.testclient import TestClient
+
+    from app.core import db
+    from app.core.config import get_settings
+    from app.main import create_app
+
+    admin = create_engine(urls[1], poolclass=NullPool, hide_parameters=True)
+    monkeypatch.setenv('WARILINK_DATABASE_PROFILE', 'managed')
+    monkeypatch.setenv('WARILINK_DATABASE_URL', urls[0])
+    monkeypatch.setenv('WARILINK_ENVIRONMENT', 'test')
+    get_settings.cache_clear()
+    db.dispose_engine()
+    try:
+        with admin.begin() as conn:
+            result = conn.execute(text('SELECT current_database()=:db'), {'db': os.environ['PHASE2A_TEST_DB']})
+            assert result.scalar_one()
+            if failure == 'revision':
+                conn.execute(text("UPDATE public.alembic_version SET version_num='phase2b_bad'"))
+                assert conn.execute(text("SELECT version_num='phase2b_bad' FROM public.alembic_version")).scalar_one()
+            elif failure == 'third_party_acl':
+                conn.execute(text('CREATE ROLE phase2b_probe NOLOGIN'))
+                conn.execute(text('GRANT SELECT ON public.groups TO phase2b_probe'))
+                assert conn.execute(text("SELECT has_table_privilege('phase2b_probe','public.groups','SELECT')"))\
+                    .scalar_one()
+            else:
+                conn.execute(text('ALTER ROLE warilink_app CREATEROLE'))
+                assert conn.execute(text("SELECT rolcreaterole FROM pg_roles WHERE rolname='warilink_app'"))\
+                    .scalar_one()
+        app = create_app()
+        with pytest.raises(RuntimeError, match='managed database startup check failed') as error:
+            with TestClient(app):
+                pytest.fail('startup accepted database drift')
+        assert error.value.__context__ is None and db._engine is None and not app.state.database_ready
+        assert TestClient(app).get('/api/v1/health').status_code == 503
+    finally:
+        with admin.begin() as conn:
+            if failure == 'revision':
+                conn.execute(text("UPDATE public.alembic_version SET version_num='4e1b7a9c2d55'"))
+            elif failure == 'third_party_acl':
+                conn.execute(text('REVOKE SELECT ON public.groups FROM phase2b_probe'))
+                conn.execute(text('DROP ROLE phase2b_probe'))
+            else:
+                conn.execute(text('ALTER ROLE warilink_app NOCREATEROLE'))
+        db.dispose_engine()
+        get_settings.cache_clear()
+        admin.dispose()
+
+
+def test_managed_app_rejects_lock_timeout(urls, monkeypatch):
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from app.core import db
+    from app.core.config import get_settings
+    from app.main import create_app
+
+    admin = create_engine(urls[1], poolclass=NullPool, hide_parameters=True)
+    monkeypatch.setenv('WARILINK_DATABASE_PROFILE', 'managed')
+    monkeypatch.setenv('WARILINK_DATABASE_URL', urls[0])
+    monkeypatch.setenv('WARILINK_ENVIRONMENT', 'test')
+    get_settings.cache_clear()
+    db.dispose_engine()
+    try:
+        with admin.begin() as conn:
+            result = conn.execute(text('SELECT current_database()=:db'), {'db': os.environ['PHASE2A_TEST_DB']})
+            assert result.scalar_one()
+            conn.execute(text('LOCK TABLE public.alembic_version IN ACCESS EXCLUSIVE MODE'))
+            app = create_app()
+            started = time.monotonic()
+            with pytest.raises(RuntimeError, match='managed database startup check failed'):
+                with TestClient(app):
+                    pytest.fail('startup accepted locked DB')
+            assert 4 <= time.monotonic() - started < 30
+            assert not app.state.database_ready and db._engine is None
+    finally:
+        db.dispose_engine()
+        get_settings.cache_clear()
+        admin.dispose()
+
+
+def test_managed_uvicorn_subprocess_start_and_failure(urls):
+    import json
+    import signal
+    import socket
+    import sys
+    import time
+    import urllib.error
+    import urllib.request
+
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('WARILINK_', 'PG'))}
+    env.update({'WARILINK_ENVIRONMENT': 'test', 'WARILINK_DATABASE_PROFILE': 'managed',
+                'WARILINK_DATABASE_URL': urls[0]})
+    cmd = [sys.executable, '-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', str(port),
+           '--workers', '1', '--lifespan', 'on', '--timeout-keep-alive', '65', '--no-proxy-headers', '--no-access-log']
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 120
+        ready = False
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/v1/health', timeout=1) as response:
+                    assert json.load(response) == {'status': 'ok', 'environment': 'test'}
+                ready = True
+                break
+            except (OSError, urllib.error.URLError):
+                time.sleep(0.2)
+        assert ready
+        req = urllib.request.Request(f'http://127.0.0.1:{port}/api/v1/identity/guest', data=b'',
+                                     headers={'X-WariLink-CSRF': '1'}, method='POST')
+        with urllib.request.urlopen(req, timeout=10) as response:
+            assert response.status == 201
+        proc.send_signal(signal.SIGTERM)
+        output, _ = proc.communicate(timeout=20)
+        # Uvicorn re-raises SIGTERM after its graceful shutdown handlers finish.
+        assert proc.returncode == -signal.SIGTERM and 'Application shutdown complete.' in output
+        assert urls[0] not in output
+        assert make_url(urls[0]).password not in output
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=10)
+    env['WARILINK_DATABASE_URL'] = make_url(urls[0]).set(password='invalid-phase2b-password')\
+        .render_as_string(hide_password=False)
+    failed = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30, check=False)
+    assert failed.returncode != 0 and 'managed database startup check failed' in failed.stdout + failed.stderr
+    assert 'invalid-phase2b-password' not in failed.stdout + failed.stderr
+    assert env['WARILINK_DATABASE_URL'] not in failed.stdout + failed.stderr
+
+
+def test_readiness_sql_budget(urls, record_property):
+    import time
+
+    from sqlalchemy import event
+
+    engine = managed_engine(urls[0])
+    count = 0
+
+    def count_query(*args):
+        nonlocal count
+        count += 1
+
+    try:
+        with engine.connect() as conn:
+            event.listen(conn, "before_cursor_execute", count_query)
+            start = time.perf_counter()
+            check_app_database(conn)
+            elapsed = time.perf_counter() - start
+            record_property("readiness_sql_count", count)
+            record_property("readiness_elapsed_seconds", elapsed)
+            assert count <= 50
+    finally:
+        engine.dispose()

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "workers_per_instance": 1,
+  "container_concurrency": 2,
+  "min_instances": 0,
+  "max_instances_per_revision": 2,
+  "overlapping_revisions": 2,
+  "pool_size": 4,
+  "max_overflow": 0,
+  "pool_timeout_seconds": 5,
+  "pool_recycle_seconds": 300,
+  "connect_timeout_seconds": 5,
+  "normal_api_connections": 8,
+  "revision_overlap_connections": 8,
+  "migration_connections": 1,
+  "other_jobs_reserved_connections": 4,
+  "safety_headroom_connections": 11,
+  "required_available_connections": 32
+}

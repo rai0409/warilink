@@ -14,12 +14,15 @@ export WARILINK_MIGRATOR_PASSWORD="$(openssl rand -hex 24)"
 export WARILINK_BACKUP_PASSWORD="$(openssl rand -hex 24)"
 container_id=''
 cleanup() {
+  if [[ -n "${api_name:-}" && -n "${api_id:-}" ]] && [[ "$(docker inspect -f '{{.Id}} {{index .Config.Labels "warilink.phase2a.run"}}' "$api_name" 2>/dev/null || true)" == "$api_id $run_id" ]]; then
+    docker rm -f "$api_name" >/dev/null
+  fi
   if [[ -n "$container_id" ]] && [[ "$(docker inspect -f '{{.Id}} {{index .Config.Labels "warilink.phase2a.run"}}' "$name" 2>/dev/null || true)" == "$container_id $run_id" ]]; then
-    docker rm -f "$name" >/dev/null
+    docker rm -fv "$name" >/dev/null
   fi
   rm -f -- "$fixture/ca.key" "$fixture/ca.crt" "$fixture/ca.srl" "$fixture/server.key" \
     "$fixture/server.csr" "$fixture/server.crt" "$fixture/ext.cnf" "$fixture/unknown.log" "$fixture/rollback.log"
-  rm -f -- "$fixture"/preflight-*.log "$fixture/postcondition-injection.sql" "$fixture/postcondition.log" "$fixture/third-party-injection.sql" "$fixture/third-party-post.log"
+  rm -f -- "$fixture"/preflight-*.log "$fixture/postcondition-injection.sql" "$fixture/postcondition.log" "$fixture/third-party-injection.sql" "$fixture/third-party-post.log" "$fixture/api-normal.log" "$fixture/api-bad.log" "$fixture/api-acl.log"
   rmdir -- "$fixture"
 }
 trap cleanup EXIT
@@ -29,7 +32,8 @@ printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > "$fixture
 openssl x509 -req -in "$fixture/server.csr" -CA "$fixture/ca.crt" -CAkey "$fixture/ca.key" -CAcreateserial -out "$fixture/server.crt" -days 1 -extfile "$fixture/ext.cnf" >/dev/null 2>&1
 chmod 600 "$fixture/server.key"
 container_id=$(docker run -d --name "$name" --label "warilink.phase2a.run=$run_id" -p 127.0.0.1::5432 \
-  -e POSTGRES_PASSWORD -e POSTGRES_DB -v "$fixture:/fixture:ro" --entrypoint sh postgres:18-alpine \
+  -e POSTGRES_PASSWORD -e POSTGRES_DB -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
+  -v "$fixture:/fixture:ro" --entrypoint sh postgres:18-alpine \
   -c 'cp /fixture/server.key /tmp/server.key && cp /fixture/server.crt /tmp/server.crt && chmod 600 /tmp/server.key && chown postgres:postgres /tmp/server.key /tmp/server.crt && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key')
 for _ in $(seq 1 60); do
   if docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d "$test_db" >/dev/null 2>&1; then break; fi
@@ -224,6 +228,75 @@ if [[ -n "${PHASE2A_IMAGE:-}" ]]; then
   invalid_status=$?
   set -e
   [[ "$invalid_status" == 3 ]]
+  api_name="warilink-phase2b-api-${run_id}"
+  api_url="postgresql+psycopg://warilink_app:${WARILINK_APP_PASSWORD}@localhost:5432/${test_db}?sslmode=verify-full&sslrootcert=%2Ffixture%2Fca.crt"
+  start_api() {
+    local db_url=$1
+    docker run -d --name "$api_name" --network "container:$name" --label "warilink.phase2a.run=$run_id" \
+      -v "$fixture/ca.crt:/fixture/ca.crt:ro" -e WARILINK_ENVIRONMENT=test -e WARILINK_DATABASE_PROFILE=managed \
+      -e "WARILINK_DATABASE_URL=$db_url" "$PHASE2A_IMAGE" \
+      uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --lifespan on \
+      --timeout-keep-alive 65 --no-proxy-headers --no-access-log
+  }
+  api_id=$(start_api "$api_url")
+  [[ "$(docker inspect -f '{{.Id}} {{index .Config.Labels "warilink.phase2a.run"}}' "$api_name")" == "$api_id $run_id" ]]
+  echo "image API container=$api_id label=$run_id"
+  ready=0
+  for _ in $(seq 1 120); do
+    if docker exec "$name" wget -q -O /dev/null http://127.0.0.1:8000/api/v1/health; then ready=1; break; fi
+    [[ "$(docker inspect -f '{{.State.Running}}' "$api_name")" == true ]] || break
+    sleep 1
+  done
+  [[ "$ready" == 1 ]]
+  docker exec "$name" wget -q -O /dev/null --header='X-WariLink-CSRF: 1' --post-data='' http://127.0.0.1:8000/api/v1/identity/guest
+  docker stop -t 15 "$api_name" >/dev/null
+  [[ "$(docker wait "$api_name")" == 0 ]]
+  docker logs "$api_name" > "$fixture/api-normal.log" 2>&1
+  ! grep -Fq "$WARILINK_APP_PASSWORD" "$fixture/api-normal.log"
+  ! grep -Fq "$api_url" "$fixture/api-normal.log"
+  grep -E 'Application startup complete|Application shutdown complete' "$fixture/api-normal.log"
+  docker rm "$api_name" >/dev/null
+  echo 'image API startup, health, guest and SIGTERM: PASS'
+  # A bad password must stop the process rather than accept HTTP.
+  bad_url="postgresql+psycopg://warilink_app:incorrect-synthetic-password@localhost:5432/${test_db}?sslmode=verify-full&sslrootcert=%2Ffixture%2Fca.crt"
+  api_id=$(start_api "$bad_url")
+  echo 'image invalid authentication: container started'
+  for _ in $(seq 1 30); do
+    [[ "$(docker inspect -f '{{.State.Running}}' "$api_name")" == false ]] && break
+    sleep 1
+  done
+  [[ "$(docker inspect -f '{{.State.Running}}' "$api_name")" == false ]]
+  echo 'image invalid authentication: process exited'
+  [[ "$(docker wait "$api_name")" != 0 ]]
+  echo 'image invalid authentication: nonzero exit confirmed'
+  docker logs "$api_name" > "$fixture/api-bad.log" 2>&1
+  grep -q 'managed database startup check failed' "$fixture/api-bad.log"
+  echo 'image invalid authentication: fixed failure message confirmed'
+  ! grep -Fq 'incorrect-synthetic-password' "$fixture/api-bad.log"
+  ! grep -Fq "$bad_url" "$fixture/api-bad.log"
+  grep 'managed database startup check failed' "$fixture/api-bad.log"
+  docker rm "$api_name" >/dev/null
+  echo 'image API invalid authentication rejected without secret log: PASS'
+  # A committed third-party grant is visible to the API startup connection.
+  docker exec "$name" psql -q -v ON_ERROR_STOP=1 -U postgres -d "$test_db" \
+    -c 'CREATE ROLE phase2b_image_probe NOLOGIN' -c 'GRANT SELECT ON public.groups TO phase2b_image_probe'
+  [[ "$(docker exec "$name" psql -U postgres -d "$test_db" -Atc "SELECT has_table_privilege('phase2b_image_probe','public.groups','SELECT')")" == t ]]
+  api_id=$(start_api "$api_url")
+  for _ in $(seq 1 30); do
+    [[ "$(docker inspect -f '{{.State.Running}}' "$api_name")" == false ]] && break
+    sleep 1
+  done
+  [[ "$(docker inspect -f '{{.State.Running}}' "$api_name")" == false ]]
+  [[ "$(docker wait "$api_name")" != 0 ]]
+  docker logs "$api_name" > "$fixture/api-acl.log" 2>&1
+  grep -q 'managed database startup check failed' "$fixture/api-acl.log"
+  ! grep -Fq "$WARILINK_APP_PASSWORD" "$fixture/api-acl.log"
+  ! grep -Fq "$api_url" "$fixture/api-acl.log"
+  grep 'managed database startup check failed' "$fixture/api-acl.log"
+  docker rm "$api_name" >/dev/null
+  docker exec "$name" psql -q -v ON_ERROR_STOP=1 -U postgres -d "$test_db" \
+    -c 'REVOKE SELECT ON public.groups FROM phase2b_image_probe' -c 'DROP ROLE phase2b_image_probe'
+  echo 'image API third-party ACL rejected without secret log: PASS'
 else
   "$python_bin" -m app.ops.cloudrun_migrate
 fi

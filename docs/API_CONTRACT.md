@@ -310,3 +310,6 @@ OpenAPI: `GET /api/v1/openapi.json`(TS型は `packages/contracts` に生成)。�
 セッション、CSRF、グループの権限確認に代わるものではありません。既定の `ip` モードは従来どおりです。
 
 招待確認・参加は固定 path に JSON の `token` を送る。参加は `claim_member_id` または `new_member_name` を併送する。旧 token 付き API は廃止した。
+
+Managed DB runtime では、起動前検査が完了していない間、または shutdown 後の HTTP 要求に対し、
+通常の Problem Details 形式で `503 DATABASE_NOT_READY` を返す。正常起動後の health 応答は変わらない。

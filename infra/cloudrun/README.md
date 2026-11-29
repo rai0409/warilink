@@ -36,7 +36,7 @@ Neon の pooler を示すホスト名は拒否しますが、任意の名前か�
 
 初期 pool は worker 1、concurrency 2 に対して size 4、overflow 0、timeout 5 秒、recycle 300 秒、
 connect timeout 5 秒です。通常処理と独立 rate limit session が同時に接続する前提で、実測が必要です。
-instance・revision 重複・Job を含む最終予算は Phase 2B で決めます。
+instance・revision 重複・Job を含む予算は下記 Phase 2B 設計値を参照してください。
 
 Migration は専用 URL `WARILINK_MIGRATOR_DATABASE_URL` と `NullPool` を使用し、transaction 内の
 専用 advisory lock を取得します。`lock_timeout=5s` と `statement_timeout=120s` は migration の
@@ -57,3 +57,40 @@ sequence の app の USAGE・SELECT と backup の SELECT だけを許可しま�
 専用 PostgreSQL 18 による再現コマンドと対象範囲は `infra/cloudrun/local-db/README.md` を参照して
 ください。独立レビューと Neon の実環境検証は未実施です。GCS 削除ジャーナルと Cloud Run 起動統合は
 Phase 2B 以降の課題であり、本番・商用公開に使用できません。FREE_RELEASE=NO_GO。
+
+## Phase 2B API 起動・接続予算
+
+Cloud Run API は以下の command を明示します（既存 Dockerfile の既定 CMD は変更しません）。
+
+```
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --lifespan on --timeout-keep-alive 65 --no-proxy-headers --no-access-log
+```
+
+managed profile は起動前に同一 pool で read-only の DB 検査を実行し、失敗時は起動しません。
+`GET /api/v1/health` は起動時検査成功を示し、継続的な DB 可用性を監視しません。
+API の startup probe はこの path・port 8000、initialDelaySeconds 0、periodSeconds 10、
+timeoutSeconds 5、failureThreshold 12 を暫定設計とします。120 秒は起動予算であり、個別 SQL の
+statement timeout ではありません。API の成功後に Web、その後 Caddy を起動する依存関係を設計します。
+
+`connection-budget.json` は worker 1、concurrency 2、revision ごと最大 2 instance、同時 2 revision を
+前提とします。通常 API 8、revision 重複 8、migration 1、他の運用 Job 予約 4、安全余裕 11 で、
+内部予約・管理者・他サービス分を除いた利用可能接続枠を 32 要求します。これは DB の max_connections
+実測値ではありません。Cloud Run の最大 instance は一時的に超過し得て、余裕 11 枠で必ず収まる保証は
+ありません。migration は単一 task・同時実行 1、他の Job の 4 枠は予約であって実行許可ではありません。
+各 Job の接続数と重複制御は後続工程で検証します。probe、revision・worker の強制、実接続上限は
+実環境未検証です。managed profile を選んでも公開可能にはならず、FREE_RELEASE=NO_GO です。
+
+## 公開拒否と設計用 manifest
+
+`service.yaml.example` と `migration-job.yaml.example` は未公開の設計例です。Service は
+`K_SERVICE`、`K_REVISION`、`K_CONFIGURATION` の存在、または明示的な
+`WARILINK_DEPLOYMENT_TARGET=cloudrun` により設定や profile に関係なく起動を拒否します。
+Phase 3 で永続削除ジャーナルと運用・セキュリティ検証を完了した後、`app/main.py` のこの
+拒否条件を見直す必要があります。Job は別 service account と migrator 専用 secret を使い、
+複数 execution の同時実行は運用側で制御します。CA secret のパスは DB URL 内の
+`sslrootcert` と一致させてください。実際の IAM、Cloud Run 設定と通信時間は未検証です。
+
+起動時の read-only transaction は個別 statement 10 秒、lock 5 秒、transaction 全体 90 秒を
+上限とします。接続を含む起動予算は 120 秒であり、各 timeout は別の制約です。
+検証には PostgreSQL 18 を使用しました。`transaction_timeout` を受け付けない DB では起動検査が
+失敗します。実際の managed PostgreSQL のバージョン・機能・起動時間は未確認です。

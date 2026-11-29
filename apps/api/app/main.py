@@ -1,9 +1,16 @@
+import os
+from contextlib import asynccontextmanager
+
 import anyio
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
 
 from app.core import errors, iap
 from app.core.config import get_settings
+from app.core.db import dispose_engine, get_engine
+from app.core.managed_db import check_app_database
 from app.core.security import RateLimited
 from app.modules.expenses.router import router as expenses_router
 from app.modules.groups.router import router as groups_router
@@ -17,12 +24,54 @@ API_PREFIX = "/api/v1"
 
 
 def create_app() -> FastAPI:
+    target = os.environ.get("WARILINK_DEPLOYMENT_TARGET")
+    if any(name in os.environ for name in ("K_SERVICE", "K_REVISION", "K_CONFIGURATION")) or target == "cloudrun":
+        raise RuntimeError("Cloud Run service startup is disabled") from None
+    if target is not None and target != "standard":
+        raise RuntimeError("invalid deployment target") from None
     s = get_settings()
     # 本番の危険な設定は get_settings() の検証で起動前に拒否される(config.production_problems)
     prod = s.environment == "production"
-    app = FastAPI(title="WariLink API", version="0.1.0",
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if s.database_profile != "managed":
+            yield
+            return
+        app.state.database_ready = False
+
+        def check_database() -> None:
+            engine = get_engine()
+            if engine.url != make_url(s.database_url):
+                raise ValueError("database configuration mismatch")
+            with engine.connect() as connection, connection.begin():
+                connection.execute(text("SET TRANSACTION READ ONLY"))
+                connection.execute(text("SET LOCAL lock_timeout = '5s'"))
+                connection.execute(text("SET LOCAL statement_timeout = '10s'"))
+                connection.execute(text("SET LOCAL transaction_timeout = '90s'"))
+                check_app_database(connection)
+
+        failed = False
+        try:
+            await anyio.to_thread.run_sync(check_database)
+        except Exception:  # noqa: BLE001
+            failed = True
+        if failed:
+            try:
+                await anyio.to_thread.run_sync(dispose_engine)
+            except Exception:  # noqa: BLE001
+                pass
+            raise RuntimeError("managed database startup check failed") from None
+        app.state.database_ready = True
+        try:
+            yield
+        finally:
+            app.state.database_ready = False
+            await anyio.to_thread.run_sync(dispose_engine)
+
+    app = FastAPI(title="WariLink API", version="0.1.0", lifespan=lifespan,
                   openapi_url=None if prod else f"{API_PREFIX}/openapi.json",
                   docs_url=None if prod else f"{API_PREFIX}/docs", redoc_url=None if prod else "/redoc")
+    app.state.database_ready = False
     app.add_middleware(
         CORSMiddleware, allow_origins=s.allowed_origins, allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
@@ -42,7 +91,9 @@ def create_app() -> FastAPI:
                 return errors._problem(request, 500, "INTERNAL_ERROR", "処理に失敗しました")
 
         health = request.method == "GET" and request.url.path == f"{API_PREFIX}/health"
-        if s.rate_limit_source == "iap" and not health:
+        if s.database_profile == "managed" and not app.state.database_ready:
+            response = errors._problem(request, 503, "DATABASE_NOT_READY", "データベースの準備ができていません")
+        elif s.rate_limit_source == "iap" and not health:
             assertions = request.headers.getlist("x-goog-iap-jwt-assertion")
             if len(assertions) != 1:
                 response = errors._problem(request, 401, "UNAUTHENTICATED", "認証を確認できませんでした")

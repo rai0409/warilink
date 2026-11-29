@@ -1,0 +1,34 @@
+# Design example only. Separate executions must be coordinated operationally.
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: PLACEHOLDER_MIGRATION_JOB
+spec:
+  template:
+    spec:
+      taskCount: 1
+      parallelism: 1
+      template:
+        spec:
+          maxRetries: 0
+          timeoutSeconds: 300
+          serviceAccountName: PLACEHOLDER_MIGRATION_SERVICE_ACCOUNT
+          containers:
+            - image: PLACEHOLDER_API_IMAGE
+              command: [python, -m, app.ops.cloudrun_migrate]
+              env:
+                - name: WARILINK_MIGRATOR_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: PLACEHOLDER_MIGRATOR_DB_SECRET
+                      key: latest
+              volumeMounts:
+                - name: ca
+                  mountPath: /var/run/warilink-ca
+          volumes:
+            - name: ca
+              secret:
+                secretName: PLACEHOLDER_CA_SECRET
+                items:
+                  - key: latest
+                    path: ca.crt

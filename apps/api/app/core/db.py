@@ -38,6 +38,17 @@ def get_engine():
     return _engine
 
 
+def dispose_engine() -> None:
+    """Release the current engine and its session factory as one lifecycle unit."""
+    global _engine, _SessionLocal
+    with _engine_lock:
+        engine = _engine
+        _engine = None
+        _SessionLocal = None
+        if engine is not None:
+            engine.dispose()
+
+
 def get_db() -> Iterator[Session]:
     """リクエスト単位のセッション。コミットはエンドポイントが明示的に行う
     (レスポンス送信前に確定させ、コミット失敗をクライアントへ返すため)。未コミットは破棄。"""

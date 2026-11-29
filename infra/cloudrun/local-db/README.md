@@ -12,3 +12,6 @@ These local checks do not validate Neon or authorize production release.
 The script also creates isolated bootstrap failure cases and compares catalog hashes before and after
 the rejected transaction. Function-default ACL and schema drift cases are exercised in PostgreSQL
 transactions; the committed migration-drift case is restored in a `finally` block.
+TCP connections require SCRAM authentication, including loopback connections from image containers.
+Image mode also starts the API with the Cloud Run runtime command, checks health and a guest request,
+and tests SIGTERM, bad authentication and an injected third-party ACL.

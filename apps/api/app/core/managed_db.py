@@ -82,9 +82,6 @@ def migration_heads() -> list[str]:
 
 def check_app_database(conn: Connection) -> None:
     """Inspect effective privileges and schema without changing the database."""
-    import app.models.tables  # noqa: F401, PLC0415
-    from app.core.db import Base  # noqa: PLC0415
-
     def require(condition: object) -> None:
         if not condition:
             raise ManagedDBError("managed database readiness check failed")
@@ -120,64 +117,6 @@ def check_app_database(conn: Connection) -> None:
     """)).scalar_one())
     require(conn.execute(text("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname='public'"))
             .scalar_one() == "warilink_migrator")
-    for privilege in ("CREATE", "TEMPORARY"):
-        require(not conn.execute(text("SELECT has_database_privilege(current_user, current_database(), :p)"),
-                                 {"p": privilege}).scalar_one())
-    for privilege, expected in (("USAGE", True), ("CREATE", False)):
-        require(conn.execute(text("SELECT has_schema_privilege(current_user, 'public', :p)"),
-                             {"p": privilege}).scalar_one() == expected)
-    rows = conn.execute(text("""
-        SELECT c.relname, c.relkind, pg_get_userbyid(c.relowner),
-          has_table_privilege(current_user, c.oid, 'SELECT'),
-          has_table_privilege(current_user, c.oid, 'INSERT'),
-          has_table_privilege(current_user, c.oid, 'UPDATE'),
-          has_table_privilege(current_user, c.oid, 'DELETE'),
-          has_table_privilege(current_user, c.oid, 'TRUNCATE'),
-          has_table_privilege(current_user, c.oid, 'REFERENCES'),
-          has_table_privilege(current_user, c.oid, 'TRIGGER')
-        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public' AND c.relkind IN ('r','p')
-    """)).all()
-    by_name = {r[0]: r for r in rows}
-    require(set(by_name) == set(Base.metadata.tables) | {"alembic_version"})
-    for name, row in by_name.items():
-        require(row[2] == "warilink_migrator" and row[3] and not any(row[7:10]))
-        require(not any(row[4:7]) if name == "alembic_version" else all(row[4:7]))
-        for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"):
-            require(not conn.execute(text("SELECT has_table_privilege(current_user, :table, :privilege)"),
-                                     {"table": 'public."' + name + '"',
-                                      "privilege": privilege + " WITH GRANT OPTION"}).scalar_one())
-        require(not conn.execute(text("SELECT has_table_privilege(current_user, :table, 'MAINTAIN')"),
-                                 {"table": 'public."' + name + '"'}).scalar_one())
-        for privilege in ("INSERT", "UPDATE", "REFERENCES"):
-            if name == "alembic_version" or privilege == "REFERENCES":
-                require(not conn.execute(text("""
-                    SELECT EXISTS (SELECT 1 FROM pg_attribute a
-                    WHERE a.attrelid=to_regclass(:table) AND a.attnum > 0 AND NOT a.attisdropped
-                    AND has_column_privilege(current_user, a.attrelid, a.attnum, :privilege))
-                """), {"table": 'public."' + name + '"', "privilege": privilege}).scalar_one())
-        for privilege in ("SELECT", "INSERT", "UPDATE", "REFERENCES"):
-            require(not conn.execute(text("""
-                SELECT EXISTS (SELECT 1 FROM pg_attribute a
-                WHERE a.attrelid=to_regclass(:table) AND a.attnum > 0 AND NOT a.attisdropped
-                AND has_column_privilege(current_user, a.attrelid, a.attnum, :privilege))
-            """), {"table": 'public."' + name + '"',
-                    "privilege": privilege + " WITH GRANT OPTION"}).scalar_one())
-    sequences = conn.execute(text("""
-        SELECT pg_get_userbyid(c.relowner), has_sequence_privilege(current_user, c.oid, 'USAGE'),
-          has_sequence_privilege(current_user, c.oid, 'SELECT'),
-          has_sequence_privilege(current_user, c.oid, 'UPDATE')
-        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-        WHERE n.nspname='public' AND c.relkind='S'
-    """)).all()
-    require(all(r[0] == "warilink_migrator" and r[1] and r[2] and not r[3] for r in sequences))
-    require(not conn.execute(text("""
-        SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-          WHERE n.nspname='public' AND c.relkind='S' AND
-          (has_sequence_privilege(current_user,c.oid,'USAGE WITH GRANT OPTION') OR
-           has_sequence_privilege(current_user,c.oid,'SELECT WITH GRANT OPTION') OR
-           has_sequence_privilege(current_user,c.oid,'UPDATE WITH GRANT OPTION')))
-    """)).scalar_one())
     check_product_grants(conn)
     heads = migration_heads()
     revisions = conn.execute(text("SELECT version_num FROM public.alembic_version")).scalars().all()
@@ -296,55 +235,45 @@ def check_product_grants(conn: Connection) -> None:
     """)).scalar_one())
     db_owner = conn.execute(text("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database()"))
     require(db_owner.scalar_one() not in ('warilink_app', 'warilink_backup'))
-    for role in ("warilink_app", "warilink_backup"):
-        info = conn.execute(text("""
-            SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls,
-              EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid)
-            FROM pg_roles r WHERE rolname=:role
-        """), {"role": role}).one_or_none()
-        require(info is not None and not any(info))
-        for privilege, expected in (("CONNECT", True), ("CREATE", False), ("TEMPORARY", False)):
-            require(conn.execute(text("SELECT has_database_privilege(:role, current_database(), :p)"),
-                                 {"role": role, "p": privilege}).scalar_one() == expected)
-            require(not conn.execute(text("SELECT has_database_privilege(:role, current_database(), :p)"),
-                                     {"role": role, "p": privilege + " WITH GRANT OPTION"}).scalar_one())
-        for privilege, expected in (("USAGE", True), ("CREATE", False)):
-            require(conn.execute(text("SELECT has_schema_privilege(:role, 'public', :p)"),
-                                 {"role": role, "p": privilege}).scalar_one() == expected)
-            require(not conn.execute(text("SELECT has_schema_privilege(:role, 'public', :p)"),
-                                     {"role": role, "p": privilege + " WITH GRANT OPTION"}).scalar_one())
-        for table in sorted(set(Base.metadata.tables) | {"alembic_version"}):
-            for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"):
-                expected = privilege == "SELECT" or (role == "warilink_app" and table != "alembic_version"
-                                                     and privilege in ("INSERT", "UPDATE", "DELETE"))
-                params = {"role": role, "table": 'public."' + table + '"', "p": privilege}
-                require(conn.execute(text("SELECT has_table_privilege(:role,:table,:p)"), params).scalar_one()
-                        == expected)
-                params["p"] += " WITH GRANT OPTION"
-                require(not conn.execute(text("SELECT has_table_privilege(:role,:table,:p)"), params).scalar_one())
-            for privilege in ("SELECT", "INSERT", "UPDATE", "REFERENCES"):
-                for grant_option in (False, True):
-                    if not grant_option and (privilege == "SELECT" or
-                       (role == "warilink_app" and table != "alembic_version" and privilege in ("INSERT", "UPDATE"))):
-                        continue
-                    params = {"role": role, "table": 'public."' + table + '"',
-                              "p": privilege + (" WITH GRANT OPTION" if grant_option else "")}
-                    require(not conn.execute(text("""
-                        SELECT EXISTS (SELECT 1 FROM pg_attribute a
-                        WHERE a.attrelid=to_regclass(:table) AND a.attnum>0 AND NOT a.attisdropped
-                          AND has_column_privilege(:role,a.attrelid,a.attnum,:p))
-                    """), params).scalar_one())
-        for row in conn.execute(text("""
-            SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-            WHERE n.nspname='public' AND c.relkind='S'
-        """)):
-            for privilege in ("USAGE", "SELECT", "UPDATE"):
-                expected = privilege == "SELECT" or (role == "warilink_app" and privilege == "USAGE")
-                params = {"role": role, "oid": row[0], "p": privilege}
-                require(conn.execute(text("SELECT has_sequence_privilege(:role,:oid,:p)"), params).scalar_one()
-                        == expected)
-                params["p"] += " WITH GRANT OPTION"
-                require(not conn.execute(text("SELECT has_sequence_privilege(:role,:oid,:p)"), params).scalar_one())
+    # Evaluate effective privileges in sets; role, relation and column counts do not
+    # cause additional client/server round trips.
+    require(not conn.execute(text("""
+        WITH wanted_roles(name) AS (VALUES ('warilink_app'), ('warilink_backup')),
+        roles AS (SELECT w.name, r.oid, r.rolsuper, r.rolcreatedb, r.rolcreaterole,
+                         r.rolreplication, r.rolbypassrls
+                  FROM wanted_roles w LEFT JOIN pg_roles r ON r.rolname=w.name),
+        relations AS (SELECT c.oid, c.relname, c.relkind FROM pg_class c
+                      JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public'
+                      AND c.relkind IN ('r','p','S'))
+        SELECT EXISTS (SELECT 1 FROM roles r WHERE r.oid IS NULL OR r.rolsuper OR r.rolcreatedb
+          OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls
+          OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid))
+        OR EXISTS (SELECT 1 FROM roles r CROSS JOIN (VALUES ('CONNECT',true), ('CREATE',false),
+          ('TEMPORARY',false)) p(priv,expected) WHERE
+          has_database_privilege(r.oid,current_database(),p.priv) <> p.expected OR
+          has_database_privilege(r.oid,current_database(),p.priv || ' WITH GRANT OPTION'))
+        OR EXISTS (SELECT 1 FROM roles r CROSS JOIN (VALUES ('USAGE',true), ('CREATE',false)) p(priv,expected)
+          WHERE has_schema_privilege(r.oid,'public',p.priv) <> p.expected OR
+          has_schema_privilege(r.oid,'public',p.priv || ' WITH GRANT OPTION'))
+        OR EXISTS (SELECT 1 FROM roles r CROSS JOIN relations c CROSS JOIN
+          (VALUES ('SELECT'),('INSERT'),('UPDATE'),('DELETE'),
+                  ('TRUNCATE'),('REFERENCES'),('TRIGGER'),('MAINTAIN')) p(priv)
+          WHERE c.relkind IN ('r','p') AND (
+          has_table_privilege(r.oid,c.oid,p.priv) <> (p.priv='SELECT' OR
+             (r.name='warilink_app' AND c.relname<>'alembic_version' AND p.priv IN ('INSERT','UPDATE','DELETE'))) OR
+          has_table_privilege(r.oid,c.oid,p.priv || ' WITH GRANT OPTION')))
+        OR EXISTS (SELECT 1 FROM roles r CROSS JOIN relations c JOIN pg_attribute a ON a.attrelid=c.oid
+          CROSS JOIN (VALUES ('SELECT'),('INSERT'),('UPDATE'),('REFERENCES')) p(priv)
+          WHERE c.relkind IN ('r','p') AND a.attnum>0 AND NOT a.attisdropped AND (
+          has_column_privilege(r.oid,c.oid,a.attnum,p.priv || ' WITH GRANT OPTION') OR
+          (NOT (p.priv='SELECT' OR (r.name='warilink_app' AND c.relname<>'alembic_version'
+            AND p.priv IN ('INSERT','UPDATE'))) AND has_column_privilege(r.oid,c.oid,a.attnum,p.priv))))
+        OR EXISTS (SELECT 1 FROM roles r CROSS JOIN relations c CROSS JOIN
+          (VALUES ('USAGE'),('SELECT'),('UPDATE')) p(priv) WHERE c.relkind='S' AND (
+          has_sequence_privilege(r.oid,c.oid,p.priv) <> (p.priv='SELECT' OR
+            (r.name='warilink_app' AND p.priv='USAGE')) OR
+          has_sequence_privilege(r.oid,c.oid,p.priv || ' WITH GRANT OPTION')))
+    """)).scalar_one())
     # Inspect the explicit global and public-schema default ACLs for the migrator.
     acl = conn.execute(text("""
         SELECT d.defaclobjtype, COALESCE(grantee.rolname, 'PUBLIC'), x.privilege_type, x.is_grantable
