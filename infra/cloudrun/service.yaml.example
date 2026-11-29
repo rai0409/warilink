@@ -1,0 +1,92 @@
+# Design example only: this service is deliberately blocked from starting until Phase 3.
+# Build Web with --build-arg API_ORIGIN=http://127.0.0.1:8000.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: PLACEHOLDER_SERVICE
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: '0'
+        autoscaling.knative.dev/maxScale: '2'
+        run.googleapis.com/container-dependencies: '{"web":["api"],"caddy":["web"]}'
+    spec:
+      containerConcurrency: 2
+      serviceAccountName: PLACEHOLDER_SERVICE_ACCOUNT
+      containers:
+        - name: caddy
+          image: PLACEHOLDER_CADDY_IMAGE
+          ports:
+            - containerPort: 8080
+        - name: web
+          image: PLACEHOLDER_WEB_IMAGE
+          startupProbe:
+            tcpSocket:
+              port: 3000
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+        - name: api
+          image: PLACEHOLDER_API_IMAGE
+          command: [uvicorn]
+          args: [app.main:app, --host, 0.0.0.0, --port, '8000', --workers, '1', --lifespan, 'on', --timeout-keep-alive, '65', --no-proxy-headers, --no-access-log]
+          env:
+            - name: WARILINK_DEPLOYMENT_TARGET
+              value: cloudrun
+            - name: WARILINK_DATABASE_PROFILE
+              value: managed
+            - name: WARILINK_ENVIRONMENT
+              value: production
+            - name: WARILINK_COOKIE_SECURE
+              value: 'true'
+            - name: WARILINK_RATE_LIMITS_ENABLED
+              value: 'true'
+            - name: WARILINK_TRUSTED_PROXIES
+              value: '["127.0.0.1/32"]'
+            - name: WARILINK_RATE_LIMIT_SOURCE
+              value: iap
+            - name: WARILINK_IAP_AUDIENCE
+              value: PLACEHOLDER_IAP_AUDIENCE
+            - name: WARILINK_ALLOWED_ORIGINS
+              value: '["https://PLACEHOLDER_PUBLIC_ORIGIN"]'
+            - name: WARILINK_FEATURE_OCR
+              value: 'false'
+            - name: WARILINK_FEATURE_PASSKEYS
+              value: 'false'
+            - name: WARILINK_FEATURE_PAYMENT_DESTINATIONS
+              value: 'false'
+            - name: WARILINK_FEATURE_ADS
+              value: 'false'
+            - name: WARILINK_FEATURE_BILLING
+              value: 'false'
+            - name: WARILINK_FEATURE_BANK_PROVIDER
+              value: 'false'
+            - name: WARILINK_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: PLACEHOLDER_SERVICE_DB_SECRET
+                  key: latest
+            - name: WARILINK_RATE_LIMIT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: PLACEHOLDER_RATE_LIMIT_SECRET
+                  key: latest
+          volumeMounts:
+            - name: ca
+              mountPath: /var/run/warilink-ca
+          startupProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8000
+            initialDelaySeconds: 0
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+      volumes:
+        - name: ca
+          secret:
+            secretName: PLACEHOLDER_CA_SECRET
+            items:
+              - key: latest
+                path: ca.crt

@@ -1,0 +1,4 @@
+FROM caddy:2.10-alpine
+COPY infra/cloudrun/Caddyfile /etc/caddy/Caddyfile
+USER 1000:1000
+CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]

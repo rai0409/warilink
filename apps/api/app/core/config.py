@@ -24,6 +24,7 @@ class Settings(BaseSettings):
 
     environment: str = "development"  # development | test | production
     database_url: str = "postgresql+psycopg://warilink:warilink@localhost:55432/warilink"
+    database_profile: str = "standard"
 
     session_cookie_name: str = "wl_session"
     session_ttl_days: int = 90
@@ -257,6 +258,12 @@ def production_problems(s: "Settings") -> list[str]:
 
 def ensure_safe(s: Settings) -> Settings:
     """起動前の検証。本番で危険な設定なら例外で起動を中止する(fail-closed)。値はメッセージに含めない。"""
+    if s.database_profile not in ("standard", "managed"):
+        raise UnsafeProductionConfig("WARILINK_DATABASE_PROFILE must be standard or managed")
+    if s.database_profile == "managed":
+        from app.core.managed_db import validate_managed_url  # noqa: PLC0415
+
+        validate_managed_url(s.database_url)
     if s.environment not in ENVIRONMENTS:
         raise UnsafeProductionConfig(f"WARILINK_ENVIRONMENT は {' / '.join(ENVIRONMENTS)} のいずれかにしてください")
     if s.environment == "production":
